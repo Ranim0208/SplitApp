@@ -1,6 +1,15 @@
 "use client";
 
-import { DndContext, useDraggable, useDroppable, DragEndEvent } from "@dnd-kit/core";
+import { 
+  DndContext, 
+  useDraggable, 
+  useDroppable, 
+  DragEndEvent,
+  MouseSensor,
+  TouchSensor,
+  useSensor,
+  useSensors
+} from "@dnd-kit/core";
 import { Item, Person } from "@/app/page";
 import { GripVertical, Split, Trash2 } from "lucide-react";
 import clsx from "clsx";
@@ -12,6 +21,17 @@ interface SplitBoardProps {
 }
 
 export default function SplitBoard({ items, setItems, people }: SplitBoardProps) {
+  const sensors = useSensors(
+    useSensor(MouseSensor),
+    useSensor(TouchSensor, {
+      // Press and hold for 250ms to start dragging, allowing scrolling
+      activationConstraint: {
+        delay: 250,
+        tolerance: 5,
+      },
+    })
+  );
+
   const handleDragEnd = (event: DragEndEvent) => {
     const { over, active } = event;
     if (!over) return; // Dropped outside
@@ -41,7 +61,7 @@ export default function SplitBoard({ items, setItems, people }: SplitBoardProps)
   };
 
   return (
-    <DndContext onDragEnd={handleDragEnd}>
+    <DndContext sensors={sensors} onDragEnd={handleDragEnd}>
       <div className="glass-card p-6 rounded-2xl flex flex-col gap-6">
         <div className="flex items-center justify-between">
           <h2 className="text-xl font-bold flex items-center gap-2">
@@ -130,6 +150,7 @@ function DraggableItem({ item, people, onRemove }: { item: Item; people: Person[
         {...listeners} 
         {...attributes}
         className="cursor-grab hover:bg-slate-100 p-2 rounded-lg text-slate-400 hover:text-slate-600 transition-colors"
+        style={{ touchAction: 'none' }}
       >
         <GripVertical className="w-5 h-5" />
       </div>
