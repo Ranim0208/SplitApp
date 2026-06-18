@@ -22,7 +22,7 @@ export default function ReceiptUploader({ setItems }: Props) {
     setPreviewUrl(url);
 
     try {
-      const worker = await Tesseract.createWorker("eng", 1, {
+      const worker = await Tesseract.createWorker("fra+eng", 1, {
         logger: (m) => {
           if (m.status === "recognizing text") {
             setProgress(m.progress * 100);
@@ -33,27 +33,52 @@ export default function ReceiptUploader({ setItems }: Props) {
       const { data: { text } } = await worker.recognize(file);
       await worker.terminate();
 
+      console.log("Texte brut extrait par Tesseract:", text); // TODO: retirer après debug
+
       // Simple regex to find items and prices
-      // Matches: <Item Name> <Price> (e.g., "Pizza 20.50" or "Burger $10.00")
+      // Matches: <Item Name> <Price> (e.g., "Pizza 20.50", "Burger $10.00", "Plat 15,500 DT")
       const lines = text.split("\n").filter((l) => l.trim().length > 0);
       const newItems: Item[] = [];
-      const priceRegex = /([\d]+[.,][\d]{2})$/;
+      const priceRegex = /([\d]+[.,][\d]{2,3})\s*(?:DT|TND|€|\$|EUR|USD)?\s*$/i;
 
       lines.forEach((line) => {
         const match = line.match(priceRegex);
-        if (match) {
-          const priceStr = match[1].replace(",", ".");
-          const price = parseFloat(priceStr);
-          const name = line.replace(priceRegex, "").replace(/[^\w\s]/g, "").trim();
-          
-          if (name && !isNaN(price) && price > 0) {
-            newItems.push({
-              id: Math.random().toString(36).substring(7),
-              name,
-              price,
-              assignees: [],
-            });
-          }
+        if (!match) return;
+
+        const totalPriceStr = match[1].replace(",", ".");
+        const totalPrice = parseFloat(totalPriceStr);
+        const rest = line.replace(priceRegex, "").trim();
+
+        // Detect a quantity multiplier so duplicate items become separate,
+        // individually-assignable entries instead of a single merged item.
+        // Handles "2 x Coca 6.000" / "2x Coca 6.000" and "Coca x2 6.000".
+        let quantity = 1;
+        let rawName = rest;
+
+        const prefixMatch = rest.match(/^(\d+)\s*[xX]\s+(.+)$/);
+        const suffixMatch = rest.match(/^(.+?)\s*[xX]\s*(\d+)$/);
+
+        if (prefixMatch) {
+          quantity = parseInt(prefixMatch[1], 10);
+          rawName = prefixMatch[2];
+        } else if (suffixMatch) {
+          quantity = parseInt(suffixMatch[2], 10);
+          rawName = suffixMatch[1];
+        }
+
+        const name = rawName.replace(/[^\w\s]/g, "").trim();
+
+        if (!name || isNaN(totalPrice) || totalPrice <= 0 || quantity < 1) return;
+
+        const unitPrice = quantity > 1 ? totalPrice / quantity : totalPrice;
+
+        for (let i = 0; i < quantity; i++) {
+          newItems.push({
+            id: Math.random().toString(36).substring(7),
+            name,
+            price: unitPrice,
+            assignees: [],
+          });
         }
       });
 
