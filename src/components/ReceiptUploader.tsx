@@ -2,6 +2,8 @@
 
 import { useState, useRef } from "react";
 import Tesseract from "tesseract.js";
+import { preprocessImage } from "@/lib/preprocessImage";
+import { parseReceipt } from "@/lib/parseReceipt";
 import { UploadCloud, Loader2, FileImage } from "lucide-react";
 import { Item } from "@/app/page";
 
@@ -13,15 +15,19 @@ export default function ReceiptUploader({ setItems }: Props) {
   const [isProcessing, setIsProcessing] = useState(false);
   const [progress, setProgress] = useState(0);
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [note, setNote] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
 
   const processImage = async (file: File) => {
     setIsProcessing(true);
     setProgress(0);
+    setNote(null);
     const url = URL.createObjectURL(file);
     setPreviewUrl(url);
 
     try {
+      const clean = await preprocessImage(file);
+
       const worker = await Tesseract.createWorker("fra+eng", 1, {
         logger: (m) => {
           if (m.status === "recognizing text") {
@@ -29,61 +35,33 @@ export default function ReceiptUploader({ setItems }: Props) {
           }
         },
       });
+      await worker.setParameters({
+        tessedit_pageseg_mode: Tesseract.PSM.SINGLE_BLOCK,
+        preserve_interword_spaces: "1",
+        user_defined_dpi: "300",
+      });
 
-      const { data: { text } } = await worker.recognize(file);
+      const { data: { text } } = await worker.recognize(clean);
       await worker.terminate();
 
-      console.log("Texte brut extrait par Tesseract:", text); // TODO: retirer après debug
-
-      // Simple regex to find items and prices
-      // Matches: <Item Name> <Price> (e.g., "Pizza 20.50", "Burger $10.00", "Plat 15,500 DT")
-      const lines = text.split("\n").filter((l) => l.trim().length > 0);
-      const newItems: Item[] = [];
-      const priceRegex = /([\d]+[.,][\d]{2,3})\s*(?:DT|TND|€|\$|EUR|USD)?\s*$/i;
-
-      lines.forEach((line) => {
-        const match = line.match(priceRegex);
-        if (!match) return;
-
-        const totalPriceStr = match[1].replace(",", ".");
-        const totalPrice = parseFloat(totalPriceStr);
-        const rest = line.replace(priceRegex, "").trim();
-
-        // Detect a quantity multiplier so duplicate items become separate,
-        // individually-assignable entries instead of a single merged item.
-        // Handles "2 x Coca 6.000" / "2x Coca 6.000" and "Coca x2 6.000".
-        let quantity = 1;
-        let rawName = rest;
-
-        const prefixMatch = rest.match(/^(\d+)\s*[xX]\s+(.+)$/);
-        const suffixMatch = rest.match(/^(.+?)\s*[xX]\s*(\d+)$/);
-
-        if (prefixMatch) {
-          quantity = parseInt(prefixMatch[1], 10);
-          rawName = prefixMatch[2];
-        } else if (suffixMatch) {
-          quantity = parseInt(suffixMatch[2], 10);
-          rawName = suffixMatch[1];
-        }
-
-        const name = rawName.replace(/[^\w\s]/g, "").trim();
-
-        if (!name || isNaN(totalPrice) || totalPrice <= 0 || quantity < 1) return;
-
-        const unitPrice = quantity > 1 ? totalPrice / quantity : totalPrice;
-
-        for (let i = 0; i < quantity; i++) {
-          newItems.push({
-            id: Math.random().toString(36).substring(7),
-            name,
-            price: unitPrice,
-            assignees: [],
-          });
-        }
-      });
+      const { items: parsed, total } = parseReceipt(text);
+      const newItems: Item[] = parsed.map((p) => ({
+        id: Math.random().toString(36).substring(7),
+        name: p.name,
+        price: p.price,
+        assignees: [],
+      }));
 
       if (newItems.length > 0) {
         setItems((prev) => [...prev, ...newItems]);
+        const sum = newItems.reduce((acc, i) => acc + i.price, 0);
+        // Receipt total usually includes service/tax, so only warn when items EXCEED it
+        // or are far below it: that means a price or an item was misread.
+        if (total !== null && (sum > total + 0.01 || sum < total * 0.8)) {
+          setNote(
+            `Items add up to ${sum.toFixed(3)} but the receipt total is ${total.toFixed(3)}. Please check the prices.`
+          );
+        }
       } else {
         alert("Could not automatically detect items. You can add them manually.");
       }
@@ -154,8 +132,11 @@ export default function ReceiptUploader({ setItems }: Props) {
 
       {previewUrl && !isProcessing && (
         <div className="mt-2 text-sm text-center text-slate-500">
-           Image scanned successfully! Check the items on the board.
+           Image scanned! Check the items on the board.
         </div>
+      )}
+      {note && !isProcessing && (
+        <div className="text-sm text-center text-amber-600">{note}</div>
       )}
     </div>
   );
