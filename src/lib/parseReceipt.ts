@@ -1,10 +1,17 @@
 export type ParsedItem = { name: string; price: number };
-export type ParsedReceipt = { items: ParsedItem[]; total: number | null };
+export type ParsedReceipt = { items: ParsedItem[]; total: number | null; fixes: string[] };
+
+type Entry = { name: string; qty: number; lineTotal: number; key: string };
+
+/** OCR confidence (0-100) per printed price, keyed by its digits only ("32,000" -> "32000"). */
+export type PriceConfidence = Map<string, number>;
+export const priceKey = (s: string) => s.replace(/\D/g, "");
 
 // Lines that are never purchased items.
 const SKIP =
-  /\b(sous[\s-]?total|sub[\s-]?total|total|tva|t\.v\.a|taxes?|timbre|service|rendu|monnaie|change|esp[eè]ces?|cash|carte|visa|ch[eè]que|montant|net\s*[àa]\s*payer|[àa]\s*payer|remise|discount|r[ée]duction|ticket|table|serveur|caisse|date|heure|t[ée]l|tel|mf|fax|merci|bonjour|facture|re[cç]u|pay[ée]|paiement|arrondi|tip|pourboire)\b/i;
-const TOTAL_LINE = /\b(total|net\s*[àa]\s*payer|[àa]\s*payer|montant\s*(?:ttc|d[uû]))\b/i;
+  /\b(net|pa\s?[yv]\s?[ec]r|sous[\s-]?total|sub[\s-]?total|total|tva|t\.v\.a|taxes?|timbre|service|rendu|monnaie|change|esp[eè]ces?|cash|carte|visa|ch[eè]que|montant|net\s*[àa]\s*payer|[àa]\s*payer|remise|discount|r[ée]duction|ticket|table|serveur|caisse|date|heure|t[ée]l|tel|mf|fax|merci|bonjour|facture|re[cç]u|pay[ée]|paiement|arrondi|tip|pourboire)\b/i;
+// Fuzzy on purpose: OCR turns "Net A Payer" into "Nct A Paver", "Net À Pa yer", ...
+const TOTAL_LINE = /\b(total|net|pa\s?[yv]\s?[ec]r|montant\s*(?:ttc|d[uû]))\b/i;
 const SUBTOTAL_LINE = /sous[\s-]?total|sub[\s-]?total|hors\s*taxe|\bht\b/i;
 
 // Price at end of line. Accepts "12,500", "12.500" and "9 000" (OCR often drops the comma),
@@ -41,13 +48,13 @@ function cleanName(s: string): string {
   return (name.match(/\p{L}/gu) ?? []).length >= 2 ? name : "";
 }
 
-export function parseReceipt(text: string): ParsedReceipt {
+export function parseReceipt(text: string, conf?: PriceConfidence): ParsedReceipt {
   const lines = text
     .split(/\r?\n/)
     .map(normalizeLine)
     .filter((l) => l.length > 0);
 
-  const items: ParsedItem[] = [];
+  const entries: Entry[] = [];
   const totals: number[] = [];
   let pendingName = ""; // text-only line that may be the name of the next price-only line
 
@@ -59,7 +66,7 @@ export function parseReceipt(text: string): ParsedReceipt {
       const uf = line.match(/^(\d{1,2})\s*[xX×*]\s*(\d{1,5}[.,]\d{2,3})\s+(\p{L}.*)$/u);
       const ufName = uf ? cleanName(uf[3]) : "";
       if (uf && ufName && !SKIP.test(line) && +uf[1] >= 1 && +uf[1] <= 50) {
-        for (let i = 0; i < +uf[1]; i++) items.push({ name: ufName, price: toNum(uf[2]) });
+        entries.push({ name: ufName, qty: +uf[1], lineTotal: toNum(uf[2]) * +uf[1], key: priceKey(uf[2]) });
         pendingName = "";
         continue;
       }
@@ -75,7 +82,10 @@ export function parseReceipt(text: string): ParsedReceipt {
     }
     const lineTotal = toNum(m[1]);
 
-    if (TOTAL_LINE.test(line) && !SUBTOTAL_LINE.test(line)) totals.push(lineTotal);
+    if (TOTAL_LINE.test(line) && !SUBTOTAL_LINE.test(line)) {
+      totals.push(lineTotal);
+      if (entries.length > 0) break; // nothing after the total is an item
+    }
     if (SKIP.test(line)) {
       pendingName = "";
       continue;
@@ -130,13 +140,71 @@ export function parseReceipt(text: string): ParsedReceipt {
 
     if (!finalName || !(lineTotal > 0) || lineTotal >= 10000 || quantity < 1 || quantity > 50) continue;
 
-    const unit =
-      unitPrice && Math.abs(unitPrice * quantity - lineTotal) < 0.02 * Math.max(1, lineTotal)
-        ? unitPrice
-        : lineTotal / quantity;
+    // A "line" that equals the sum of everything above is the total, whatever it is called.
+    const prevSum = entries.reduce((a, e) => a + e.lineTotal, 0);
+    if (entries.length >= 2 && Math.abs(lineTotal - prevSum) <= 0.02 * prevSum) {
+      totals.push(lineTotal);
+      break;
+    }
 
-    for (let i = 0; i < quantity; i++) items.push({ name: finalName, price: Math.round(unit * 1000) / 1000 });
+    entries.push({ name: finalName, qty: quantity, lineTotal, key: priceKey(m[1]) });
   }
 
-  return { items, total: totals.length ? Math.max(...totals) : null };
+  const total = totals.length ? Math.max(...totals) : null;
+  const fixes = total !== null ? repairWithTotal(entries, total, conf) : [];
+
+  const items: ParsedItem[] = [];
+  for (const e of entries) {
+    const price = Math.round((e.lineTotal / e.qty) * 1000) / 1000;
+    for (let i = 0; i < e.qty; i++) items.push({ name: e.name, price });
+  }
+  return { items, total, fixes };
+}
+
+// Digits OCR commonly mixes up.
+const LOOKALIKE: Record<string, string> = {
+  "0": "869", "1": "7", "3": "85", "5": "63", "6": "580", "7": "1", "8": "3069", "9": "80",
+};
+
+/**
+ * If the items do not add up to the printed total, look for ONE price where swapping ONE digit
+ * for a look-alike (3<->8, 5<->6, 0<->8...) makes the sum match the total exactly.
+ * Applied only when that fix is unique, so a receipt with service/tax is left untouched.
+ */
+function repairWithTotal(entries: Entry[], total: number, conf?: PriceConfidence): string[] {
+  const sum = entries.reduce((a, e) => a + e.lineTotal, 0);
+  if (entries.length === 0 || Math.abs(sum - total) < 0.0005) return [];
+
+  const hits: { idx: number; to: number }[] = [];
+  entries.forEach((e, idx) => {
+    const str = e.lineTotal.toFixed(3);
+    for (let pos = 0; pos < str.length; pos++) {
+      for (const alt of LOOKALIKE[str[pos]] ?? "") {
+        const candidate = parseFloat(str.slice(0, pos) + alt + str.slice(pos + 1));
+        if (Math.abs(sum - e.lineTotal + candidate - total) < 0.0005) hits.push({ idx, to: candidate });
+      }
+    }
+  });
+
+  // Several possible fixes (3.5 -> 8.5 or 13 -> 18?): trust the price the OCR was least sure about.
+  const byEntry = new Map<number, number>();
+  for (const h of hits) byEntry.set(h.idx, h.to);
+  const distinctPerEntry = new Set(hits.map((h) => `${h.idx}:${h.to}`));
+  let idx: number, to: number;
+  if (distinctPerEntry.size === 1) {
+    ({ idx, to } = hits[0]);
+  } else if (conf) {
+    const ranked = [...new Set(hits.map((h) => h.idx))]
+      .map((i) => ({ i, c: conf.get(entries[i].key) ?? 100 }))
+      .sort((a, b) => a.c - b.c);
+    const sameEntryTwice = hits.filter((h) => h.idx === ranked[0].i).length > 1;
+    if (ranked.length < 2 || ranked[1].c - ranked[0].c < 5 || sameEntryTwice) return [];
+    idx = ranked[0].i;
+    to = byEntry.get(idx)!;
+  } else {
+    return [];
+  }
+  const msg = `${entries[idx].name}: ${entries[idx].lineTotal.toFixed(3)} -> ${to.toFixed(3)}`;
+  entries[idx].lineTotal = to;
+  return [msg];
 }

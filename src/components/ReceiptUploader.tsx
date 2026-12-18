@@ -3,7 +3,7 @@
 import { useState, useRef } from "react";
 import Tesseract from "tesseract.js";
 import { preprocessImage } from "@/lib/preprocessImage";
-import { parseReceipt, type ParsedReceipt } from "@/lib/parseReceipt";
+import { parseReceipt, priceKey, type ParsedReceipt, type PriceConfidence } from "@/lib/parseReceipt";
 import { UploadCloud, Loader2, FileImage } from "lucide-react";
 import { Item } from "@/app/page";
 
@@ -49,17 +49,29 @@ export default function ReceiptUploader({ setItems }: Props) {
       };
 
       // Pass 1: shadow-free image. Pass 2 (only if the total does not match): plain upscaled image.
-      let best = parseReceipt((await worker.recognize(await preprocessImage(file))).data.text);
+      const read = async (blob: Blob) => {
+        const { data } = await worker.recognize(blob, {}, { text: true, blocks: true });
+        const conf: PriceConfidence = new Map();
+        for (const b of data.blocks ?? [])
+          for (const p of b.paragraphs)
+            for (const l of p.lines)
+              for (const w of l.words) {
+                if (!/\d[.,]\d{2,3}$/.test(w.text)) continue;
+                const k = priceKey(w.text);
+                conf.set(k, Math.min(conf.get(k) ?? 100, w.confidence));
+              }
+        return parseReceipt(data.text, conf);
+      };
+
+      let best = await read(await preprocessImage(file));
       const ok = (r: ParsedReceipt) => r.items.length > 0 && r.total !== null && Math.abs(sumOf(r) - r.total) < 0.01;
       if (!ok(best)) {
-        const second = parseReceipt(
-          (await worker.recognize(await preprocessImage(file, { flatten: false }))).data.text
-        );
+        const second = await read(await preprocessImage(file, { flatten: false }));
         if (gap(second) < gap(best)) best = second;
       }
       await worker.terminate();
 
-      const { items: parsed, total } = best;
+      const { items: parsed, total, fixes } = best;
       const newItems: Item[] = parsed.map((p) => ({
         id: Math.random().toString(36).substring(7),
         name: p.name,
@@ -70,13 +82,17 @@ export default function ReceiptUploader({ setItems }: Props) {
       if (newItems.length > 0) {
         setItems((prev) => [...prev, ...newItems]);
         const sum = newItems.reduce((acc, i) => acc + i.price, 0);
-        // Receipt total usually includes service/tax, so only warn when items EXCEED it
-        // or are far below it: that means a price or an item was misread.
-        if (total !== null && (sum > total + 0.01 || sum < total * 0.8)) {
-          setNote(
-            `Items add up to ${sum.toFixed(3)} but the receipt total is ${total.toFixed(3)}. Please check the prices.`
+        const msgs: string[] = [];
+        if (fixes.length > 0) {
+          msgs.push(`Corrected a likely misread price using the receipt total (${fixes.join(", ")}).`);
+        }
+        if (total !== null && Math.abs(sum - total) > 0.001) {
+          msgs.push(
+            `Items add up to ${sum.toFixed(3)} but the receipt total is ${total.toFixed(3)}. ` +
+              `If there is no service or tax, check the prices.`
           );
         }
+        if (msgs.length > 0) setNote(msgs.join(" "));
       } else {
         alert("Could not automatically detect items. You can add them manually.");
       }
