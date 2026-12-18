@@ -4,7 +4,8 @@ import { flatten } from "./flatten";
  * Prepares a receipt photo for Tesseract: upscale small images, grayscale,
  * remove shadows / uneven lighting. Returns a PNG blob.
  */
-export async function preprocessImage(file: File): Promise<Blob> {
+export async function preprocessImage(file: File, opts: { flatten?: boolean } = {}): Promise<Blob> {
+  const doFlatten = opts.flatten ?? true;
   const bmp = await createImageBitmap(file);
 
   // Tesseract works best when text is ~30px tall: aim for ~1800px wide, never above 3000.
@@ -27,7 +28,7 @@ export async function preprocessImage(file: File): Promise<Blob> {
   for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
     gray[i] = 0.299 * img.data[p] + 0.587 * img.data[p + 1] + 0.114 * img.data[p + 2];
   }
-  const clean = flatten(gray, w, h);
+  const clean = doFlatten ? flatten(gray, w, h) : gray;
   for (let i = 0, p = 0; i < clean.length; i++, p += 4) {
     img.data[p] = img.data[p + 1] = img.data[p + 2] = clean[i];
     img.data[p + 3] = 255;

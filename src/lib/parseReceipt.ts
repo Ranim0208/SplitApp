@@ -7,8 +7,9 @@ const SKIP =
 const TOTAL_LINE = /\b(total|net\s*[àa]\s*payer|[àa]\s*payer|montant\s*(?:ttc|d[uû]))\b/i;
 const SUBTOTAL_LINE = /sous[\s-]?total|sub[\s-]?total|hors\s*taxe|\bht\b/i;
 
-const CUR = "(?:DT|TND|EUR|USD|€|\\$|D)";
-const PRICE_END = new RegExp(`(?:^|\\s)(\\d{1,5}[.,]\\d{2,3})\\s*${CUR}?\\s*[*#]?\\s*$`, "i");
+// Price at end of line. Accepts "12,500", "12.500" and "9 000" (OCR often drops the comma),
+// then an optional currency that OCR may garble ("DT" -> "py", "Dr", "0T").
+const PRICE_END = /(?:^|\s)(\d{1,5}[.,]\d{2,3}|\d{1,3}\s\d{3})\s*(?:[A-Za-z€$]{1,3})?\s*[*#]?\s*$/;
 
 /** Fix classic OCR digit mistakes inside numbers that look like prices (O->0, l->1, ...). */
 function fixNumberToken(tok: string): string {
@@ -28,7 +29,7 @@ function normalizeLine(raw: string): string {
     .trim();
 }
 
-const toNum = (s: string) => parseFloat(s.replace(",", "."));
+const toNum = (s: string) => parseFloat(s.replace(/\s/, ".").replace(",", "."));
 
 function cleanName(s: string): string {
   const name = s
@@ -67,6 +68,11 @@ export function parseReceipt(text: string): ParsedReceipt {
     }
 
     let rest = line.slice(0, m.index!).trim();
+    // "9 000" style price needs a real name before it, otherwise it is just two numbers
+    if (/\s/.test(m[1]) && !/\p{L}{2}/u.test(rest)) {
+      pendingName = "";
+      continue;
+    }
     const lineTotal = toNum(m[1]);
 
     if (TOTAL_LINE.test(line) && !SUBTOTAL_LINE.test(line)) totals.push(lineTotal);

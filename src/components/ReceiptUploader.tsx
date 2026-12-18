@@ -3,7 +3,7 @@
 import { useState, useRef } from "react";
 import Tesseract from "tesseract.js";
 import { preprocessImage } from "@/lib/preprocessImage";
-import { parseReceipt } from "@/lib/parseReceipt";
+import { parseReceipt, type ParsedReceipt } from "@/lib/parseReceipt";
 import { UploadCloud, Loader2, FileImage } from "lucide-react";
 import { Item } from "@/app/page";
 
@@ -26,8 +26,6 @@ export default function ReceiptUploader({ setItems }: Props) {
     setPreviewUrl(url);
 
     try {
-      const clean = await preprocessImage(file);
-
       const worker = await Tesseract.createWorker("fra+eng", 1, {
         logger: (m) => {
           if (m.status === "recognizing text") {
@@ -41,10 +39,27 @@ export default function ReceiptUploader({ setItems }: Props) {
         user_defined_dpi: "300",
       });
 
-      const { data: { text } } = await worker.recognize(clean);
+      const sumOf = (r: ParsedReceipt) => r.items.reduce((acc, i) => acc + i.price, 0);
+      // Distance between items and printed total (service/tax can make items < total, so
+      // being under is penalised less than being over).
+      const gap = (r: ParsedReceipt) => {
+        if (r.total === null) return r.items.length ? 1 / r.items.length : Infinity;
+        const d = r.total - sumOf(r);
+        return d >= 0 ? d : -d * 3;
+      };
+
+      // Pass 1: shadow-free image. Pass 2 (only if the total does not match): plain upscaled image.
+      let best = parseReceipt((await worker.recognize(await preprocessImage(file))).data.text);
+      const ok = (r: ParsedReceipt) => r.items.length > 0 && r.total !== null && Math.abs(sumOf(r) - r.total) < 0.01;
+      if (!ok(best)) {
+        const second = parseReceipt(
+          (await worker.recognize(await preprocessImage(file, { flatten: false }))).data.text
+        );
+        if (gap(second) < gap(best)) best = second;
+      }
       await worker.terminate();
 
-      const { items: parsed, total } = parseReceipt(text);
+      const { items: parsed, total } = best;
       const newItems: Item[] = parsed.map((p) => ({
         id: Math.random().toString(36).substring(7),
         name: p.name,
